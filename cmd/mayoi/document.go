@@ -37,6 +37,8 @@ var (
 type document struct {
 	outputOwner, outputKey string
 
+	pastedLanguage bool // inferred by paste, cleared when the buffer becomes empty
+
 	language      string // explicit language, reset when saved under a new path
 	languageOwner string // retain the selected declaration across plugin reloads
 	lexerOwner    *plugin.Plugin
@@ -81,16 +83,21 @@ type document struct {
 	// maxLineBytes, 0 for none. Only a file of JSON Lines has one: its
 	// table shows it, and in place of its source the editor says why not.
 	longLine int
-	// logProgress is how much of a file too big for the usual read has
-	// been read, 0 to 1, 0 when none is being read. The loading view
-	// shows it as a bar. logStop stops the read under way, closed as
-	// the document closes; logSwap says a read under way keeps the text
-	// it has — a reload of a clean whole-file document — rather than
-	// show the loading view.
+	// log is the file read in windows, too large to hold whole: the
+	// buffer holds a window of it, which the app moves. logProgress is
+	// how much of a file too big for the usual read has been read, 0 to
+	// 1, 0 when none is being read; the loading view shows it as a bar.
+	// logStop stops the read under way, closed as the document closes;
+	// logSwap says a read under way keeps the text it has — a reload of
+	// a clean whole-file document — rather than show the loading view;
+	// logLongLine says the read was asked for by a line too long for the
+	// usual read, so a file too small to read whole keeps the editor's
+	// guard instead.
 	log         *logDoc
 	logProgress float32
 	logStop     chan struct{}
 	logSwap     bool
+	logLongLine bool
 	// logWhole says the document was read by the whole-file path, for a
 	// file over the log threshold: its text is the whole file.
 	logWhole bool
@@ -116,6 +123,7 @@ type document struct {
 	widest        int
 	widestVersion uint64
 	diskGone      bool // the file was removed from the disk
+	diskTold      bool // a toast said the file changed on disk under changes of its own
 	autoSave      autoSave
 
 	// sync is where the document is in reading and writing its file, and
@@ -154,6 +162,8 @@ type editor struct {
 	// closers are the offsets of the closing brackets and quotes the
 	// editor put after the caret, which typing them steps over.
 	closers []int
+	// Numbered ranges must survive edits across frames, separately for each view.
+	snippet *snippetSession
 	// sticky are the lines stuck at the top of the editor in the last
 	// frame, which a click goes to.
 	sticky []int
@@ -248,6 +258,8 @@ type editor struct {
 	// areaInput is whether the text area took input since the frame read
 	// its selection, which may have moved it.
 	areaInput bool
+	// Suggestions wait until the area has updated its caret after observed typing.
+	completionTyped bool
 	// version is the version of the text the editor showed last.
 	version uint64
 	// resync has the next frame give the text area the selection, which
@@ -421,11 +433,19 @@ func (d *document) name() string {
 	return filepath.Base(d.path)
 }
 
+// dirty reports whether the document has changes not on disk. An untitled
+// document that started empty is clean whenever it is empty again, however
+// it got there, so closing it asks nothing. A log document's edits are the
+// replacements it keeps over the file's own text.
 func (d *document) dirty() bool {
 	if d.log != nil {
 		return d.log.hasEdits() || d.crlf != d.diskCRLF
 	}
-	return d.buf.Version() != d.saved || d.crlf != d.diskCRLF
+	snap := d.buf.Snapshot()
+	if d.path == "" && d.savedSnap.Len() == 0 && snap.Len() == 0 {
+		return d.crlf != d.diskCRLF
+	}
+	return snap.Version() != d.saved || d.crlf != d.diskCRLF
 }
 
 // unread reports whether the text of a document is not read yet,
@@ -562,6 +582,7 @@ func (d *document) encode() (ui.TextSnapshot, []byte, error) {
 // wrote marks the text snap, with line endings crlf, the file's.
 func (d *document) wrote(snap ui.TextSnapshot, crlf bool) {
 	d.savedSnap, d.saved = snap, snap.Version()
+	d.diskTold = false
 	d.diskCRLF = crlf
 }
 
