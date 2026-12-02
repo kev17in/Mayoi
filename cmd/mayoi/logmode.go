@@ -31,19 +31,6 @@ func (a *app) logThreshold() int64 {
 	return 0
 }
 
-// longLineWhole reports whether a file with a line too long for the
-// usual read is over the threshold, so that it is read whole instead of
-// refused: a big file shows all of its text, a small one keeps the
-// editor's guard.
-func (a *app) longLineWhole(path string) bool {
-	threshold := a.logThreshold()
-	if threshold <= 0 {
-		return false
-	}
-	info, err := os.Stat(path)
-	return err == nil && !info.IsDir() && info.Size() > threshold
-}
-
 // loadLog reads a document's file in the background: a file over the
 // threshold and within logWholeMax is read whole, with its progress in
 // the loading view; a larger one opens in windows, of an index of its
@@ -51,8 +38,14 @@ func (a *app) longLineWhole(path string) bool {
 // their turn, as documents queued whole-file reads do.
 func (a *app) loadLog(d *document) {
 	// A reload of a clean whole-file document keeps its text while the
-	// file is read again, rather than trade it for the loading view.
-	d.logSwap = d.logWhole && d.sync == syncIdle && !d.dirty()
+	// file is read again, rather than trade it for the loading view. A
+	// revert is not a reload: what shows is the text to let go, so the
+	// view locks and waits.
+	if d.logRevert {
+		d.logSwap = false
+	} else {
+		d.logSwap = d.logWhole && d.sync == syncIdle && !d.dirty()
+	}
 	d.sync, d.loadErr, d.readingAt = syncLoading, nil, time.Time{}
 	if !slices.Contains(a.logQueue, d) {
 		a.logQueue = append(a.logQueue, d)
@@ -61,8 +54,9 @@ func (a *app) loadLog(d *document) {
 }
 
 // logWholeMax is the largest file that opens whole, over the threshold;
-// a larger one opens in windows instead, its whole text never held.
-const logWholeMax = 512 << 20
+// a larger one opens in windows instead, its whole text never held. It
+// is a variable so a test can bring it down and drive that path.
+var logWholeMax = int64(512 << 20)
 
 // pumpLog starts the reads the queue holds, one at a time.
 func (a *app) pumpLog() {
@@ -82,6 +76,10 @@ func (a *app) pumpLog() {
 	d.logStop = stop
 	path := d.path
 	root := a.root
+	// The threshold and the long-line guard are read here, on the UI
+	// thread, so the read below decides on its own.
+	threshold, longLine := a.logThreshold(), d.logLongLine
+	d.logLongLine = false
 	progress := func(read, total int64) {
 		a.post(func() {
 			if d.sync == syncLoading && total > 0 {
@@ -92,12 +90,18 @@ func (a *app) pumpLog() {
 	bg.Go(func() {
 		var got wholeFile
 		var l *logDoc
-		if info, err := os.Stat(path); err != nil {
+		info, err := os.Stat(path)
+		switch {
+		case err != nil:
 			got.err = err
-		} else if info.Size() > logWholeMax {
+		case longLine && threshold > 0 && info.Size() <= threshold && info.Size() <= maxOpenBytes:
+			// A line too long in a file not big enough to read whole:
+			// the editor's guard holds, as it does without the setting.
+			got.err = errLongLine
+		case info.Size() > logWholeMax:
 			// Too much to hold whole: the file opens in windows.
 			l, got.err = openLogDocRead(path, stop, progress)
-		} else {
+		default:
 			got = readWholeFile(path, stop, progress)
 		}
 		var buf *ui.TextBuffer
@@ -127,7 +131,10 @@ func (a *app) pumpLog() {
 				a.logOpened(d, path, root, l)
 				return
 			}
-			if !a.loadsClosed && a.root == root && slices.Contains(a.docs, d) && d.path == path && d.sync == syncLoading && !d.dirty() && got.err == nil {
+			if !a.loadsClosed && a.root == root && slices.Contains(a.docs, d) && d.path == path && d.sync == syncLoading && got.err == nil && (!d.dirty() || d.logRevert) {
+				// A revert takes the file's text over the document's
+				// changes, and is clean from here.
+				d.logRevert = false
 				d.logWhole = true
 				d.buf.Restore(buf.Snapshot())
 				d.hist = history{}
@@ -161,6 +168,7 @@ func (a *app) pumpLog() {
 			}
 			if slices.Contains(a.docs, d) && d.path == path && d.sync == syncLoading {
 				if got.err != nil {
+					d.logRevert = false // the text to let go stays: the file could not be read
 					d.sync, d.loadErr = syncLoadFailed, got.err
 				} else {
 					d.sync = syncIdle // a reload of a document typed in: its text stays
@@ -178,6 +186,7 @@ func (a *app) pumpLog() {
 // to its first window: the read ends as the window is put in place.
 func (a *app) logOpened(d *document, path, root string, l *logDoc) {
 	if !a.loadsClosed && a.root == root && slices.Contains(a.docs, d) && d.path == path && d.sync == syncLoading && !d.dirty() {
+		d.logRevert = false
 		if d.log != nil {
 			d.log.close()
 		}
@@ -187,6 +196,7 @@ func (a *app) logOpened(d *document, path, root string, l *logDoc) {
 		return
 	}
 	l.close()
+	d.logRevert = false
 	if slices.Contains(a.docs, d) && d.path == path && d.sync == syncLoading {
 		d.sync = syncIdle // typed in while it was indexed: its text stays
 	}
@@ -482,7 +492,8 @@ func (d *editor) logSelect(start, end int64) {
 }
 
 // writeLog saves a log document in the background, for the saves waiting,
-// which it answers.
+// which it answers. A file that changed on disk since the document read
+// it is asked about, not written over.
 func (a *app) writeLog(d *document) {
 	d.sync = syncSaving
 	l := d.log
@@ -494,9 +505,26 @@ func (a *app) writeLog(d *document) {
 	}
 	crlf, path := d.crlf, d.path
 	saved := l.editsCopy()
+	// overwrite is set once the person answered the conflict question:
+	// the file as it stands is written over, whatever its stamp.
+	overwrite := d.stamp == nil
 	bg.Go(func() {
-		_, nf, err := l.saveTo(path, crlf, saved)
+		_, nf, err := l.saveTo(path, crlf, saved, overwrite)
 		a.post(func() {
+			if errors.Is(err, errLogChanged) {
+				// The file changed since it was read: the save waits to
+				// be told whether to write over it.
+				d.sync = syncConflict
+				if len(d.queued) > 0 {
+					// A save asked for since, as an overwrite, has the
+					// last word, for these saves too.
+					d.queued = append(d.waiters, d.queued...)
+					d.waiters = nil
+				} else {
+					a.logSaveConflict(d)
+				}
+				return
+			}
 			if err != nil {
 				d.sync = syncIdle
 				a.answerSaves(d, err)
@@ -506,8 +534,11 @@ func (a *app) writeLog(d *document) {
 			if slices.Contains(a.docs, d) && d.path == path && d.log == l {
 				// The file is the text: its index is the base now, and
 				// the edits made since the save began move onto it. The
-				// undo steps are of the base that was.
+				// undo steps are of the base that was. A save to a new
+				// path, as Save As chose, is the file of the document
+				// from now on: its windows read it.
 				l.takeFile(nf, saved)
+				l.setPath(path)
 				d.hist.undo, d.hist.redo = nil, nil
 				d.stamp = nf.stamp
 				d.diskCRLF = crlf
@@ -682,7 +713,7 @@ func (a *app) logSaveConflict(d *document) {
 			}
 			d.sync = syncIdle
 			a.answerSaves(d, errNotSaved)
-			a.reloadDoc(d)
+			a.revertLocal(d)
 		},
 		cancel: func() {
 			if d.sync == syncConflict {
@@ -690,4 +721,18 @@ func (a *app) logSaveConflict(d *document) {
 			}
 		},
 	})
+}
+
+// revertLocal makes a local big document the file's on disk again, as the
+// conflict question's other choice: its changes are let go and the file
+// is read once more in the background, off the UI thread, whole or in
+func (a *app) revertLocal(d *document) {
+	if d.log != nil {
+		// A windowed document's changes live in its index, not its
+		// buffer: they are let go with it.
+		d.log.close()
+		d.log = nil
+	}
+	d.logRevert = true
+	a.loadLog(d)
 }

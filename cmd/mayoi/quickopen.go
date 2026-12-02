@@ -8,7 +8,6 @@ import (
 	"strconv"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	"github.com/egoist/mygo/ui"
 
@@ -327,8 +326,8 @@ func (a *app) quickFooter(c *ui.Context, isLine bool, open, tip string, prefixes
 func (a *app) quickRow(c *ui.Context, rel string, positions []int) {
 	p := a.pal
 	base := strings.LastIndexByte(rel, '/') + 1
-	icon, col := fileIcon(p, rel[base:])
-	ui.Icon(c, icon).FontSize(15).TextColor(col)
+	icon, col := fileIcon(p, rel)
+	iconElement(c, icon, 15, col)
 	ui.RichText(c, a.matchSpans(rel[base:], base, positions, p.text)...).FontSize(13).SingleLine().Shrink(0)
 	if dir := path.Dir(rel); dir != "." {
 		ui.RichText(c, a.matchSpans(dir, 0, positions, p.faint)...).FontSize(12).SingleLine().Shrink(1)
@@ -484,13 +483,9 @@ func (a *app) quickSymbols(c *ui.Context, query string) {
 		}
 		q.open = false
 		if d := a.activeEditor(); d != nil {
+			// To the symbol, with its name selected.
 			sym := syms[q.results[i].Index]
-			a.editActive(func(d *editor) {
-				// To the line, with the name selected.
-				a.jumpToScope(d, sym.Line)
-				s, _ := d.buf.Snapshot().LineRange(sym.Line)
-				d.selectRange(s+sym.Col, s+sym.Col+utf8.RuneCountInString(sym.Name), false)
-			})()
+			a.editActive(func(d *editor) { a.goToSymbol(d, sym) })()
 		}
 	}
 	ui.Overlay(c, func() {

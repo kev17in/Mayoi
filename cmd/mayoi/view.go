@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	_ "embed"
 	"fmt"
 	"image"
@@ -21,7 +22,6 @@ import (
 	"github.com/egoist/mygo/ui"
 
 	"mayoi/internal/git"
-	"mayoi/internal/highlight"
 	"mayoi/internal/remote"
 	"mayoi/locales"
 )
@@ -55,10 +55,15 @@ func (a *app) view(c *ui.Context) {
 		a.start()
 	}
 	a.drain()
+	for _, d := range a.docs {
+		if d.pastedLanguage && d.buf.Snapshot().Len() == 0 {
+			a.clearDocumentLanguage(d)
+		}
+	}
 	a.pumpChain()
 	// The key the keymap took is let go of where its release does not
 	// come: in a place with no text, or another window.
-	if a.held != nil && (a.blurred || a.keyFocus != placeEditor && a.keyFocus != placeInput) {
+	if a.held != nil && (a.blurred || a.keyFocus != placeEditor && a.keyFocus != placeInput && a.keyFocus != placeDiff) {
 		a.held = nil
 	}
 	// The places that take the keys say so as they are built.
@@ -80,7 +85,11 @@ func (a *app) view(c *ui.Context) {
 	c.SetZoom(float32(math.Pow(1.2, float64(a.settings.ZoomLevel))))
 	// Which pane has the keyboard focus, as the frame before left it, and
 	// which column: its editor is the one typing is of.
+	keys := -1
 	for i, col := range a.cols {
+		if col.body.FocusWithin(c) {
+			keys = i
+		}
 		if len(col.tabs) > 0 {
 			col.holds = holdNone // a tab came: the column holds the keys no more
 		}
@@ -100,6 +109,9 @@ func (a *app) view(c *ui.Context) {
 		case t.ed != nil && t.ed.vscroll.FocusWithin(c):
 			a.focus, a.col = paneEditor, i
 			t.ed.typist = t.ed
+		case t.ed != nil && t.ed.unread() && col.body.FocusWithin(c):
+			// Try Again of a file not read focused makes it the column too.
+			a.focus, a.col = paneEditor, i
 		case t.term != nil && (t.term.view.FocusWithin(c) || t.term.findInput.Focused(c)):
 			a.focus, a.col = paneEditor, i
 		case t.view != nil && t.view.pane.FocusWithin(c):
@@ -114,12 +126,19 @@ func (a *app) view(c *ui.Context) {
 			a.focus, a.col = paneEditor, i
 		}
 	}
+	if keys >= 0 && keys != a.keysCol {
+		a.keyboardTo(a.cols[keys])
+	}
+	a.keysCol = keys
 	a.autoSaveTick()
 	switch {
 	case a.panelTerm != nil && (a.panelTerm.view.FocusWithin(c) || a.panelTerm.findInput.Focused(c)):
 		a.focus = paneTerminal
 	case a.files.List.FocusWithin(c):
 		a.focus = paneFiles
+	}
+	if s := &a.completion; s.ed != nil && (a.activeEditor() != s.ed || !s.ed.vscroll.Focused(c) || a.blurred) {
+		a.closeCompletion()
 	}
 
 	ui.Column(c).Fill().Background(p.chrome).Children(func() {
@@ -705,7 +724,7 @@ func (a *app) columnView(c *ui.Context, col *column) {
 					a.issueViewUI(c, shown.issue)
 				case shown.ed.unread():
 					a.hideEditor(shown.ed)
-					a.loadingView(c, shown.ed)
+					a.loadingView(c, col, shown.ed)
 				case shown.ed.preview != nil:
 					a.hideEditor(shown.ed)
 					v := shown.ed.preview
@@ -731,6 +750,11 @@ func (a *app) columnView(c *ui.Context, col *column) {
 						a.hideEditor(ed)
 					}
 					shown.ed.areaCol, shown.ed.areaBuild, shown.ed.seenBuild = col, a.builds, a.builds
+					if col == a.findCol {
+						// A match stepped to in the pass before, as by a find
+						// arrow, is where the editor goes in this one.
+						a.findReveal(shown.ed)
+					}
 					a.editorView(c, shown.ed)
 					a.hunkPeekView(c, shown.ed)
 					a.reviewBoxView(c, shown.ed)
@@ -740,6 +764,7 @@ func (a *app) columnView(c *ui.Context, col *column) {
 					}
 					a.vimLineView(c, shown.ed)
 					a.wikiSuggestView(c, shown.ed)
+					a.completionView(c, shown.ed)
 				}
 			})
 		}
@@ -998,11 +1023,16 @@ func (a *app) breadcrumbs(c *ui.Context, col *column, t *colTab) {
 	if k := &a.crumbs; k.open && k.heads && k.tab == t && k.at >= len(chain) {
 		a.closeCrumbs()
 	}
+	// The symbols of a file go as its name does: with the name, in the tab
+	// of another file, or with the text. Another column's box stays.
+	if k := &a.crumbs; k.open && k.self && k.col == col && (k.tab != t || d == nil) {
+		a.closeCrumbs()
+	}
 	ui.Row(c).Height(crumbsH).Padding(0, 14).Gap(4).AlignItems(ui.Center).Background(p.editor).Clip().Children(func() {
 		for i, part := range parts {
 			last := i == len(parts)-1
 			if last {
-				icon, col := fileIcon(p, part.name)
+				icon, col := fileIcon(p, cmp.Or(t.path(), part.name))
 				switch {
 				case t.diff != nil && t.diff.commit != nil && t.diff.commit.pr != nil:
 					icon, col = iconPullRequest, p.accent
@@ -1011,7 +1041,7 @@ func (a *app) breadcrumbs(c *ui.Context, col *column, t *colTab) {
 				case t.diff != nil:
 					icon, col = iconDiff, p.changed
 				}
-				ui.Icon(c, icon).FontSize(13).TextColor(col)
+				iconElement(c, icon, 13, col)
 			}
 			if part.dir != "" && t.diff == nil {
 				// A folder: its files in a box below it.
@@ -1032,6 +1062,28 @@ func (a *app) breadcrumbs(c *ui.Context, col *column, t *colTab) {
 				})
 				if b.Clicked() {
 					a.openCrumbs(col, t, part.dir)
+				}
+				if on {
+					a.crumbsBox(c, b)
+				}
+			} else if last && d != nil {
+				// The file itself: its symbols below it, as go to symbol
+				// lists them.
+				k := &a.crumbs
+				on := k.open && k.self && k.tab == t
+				label := locales.CrumbsCurrentFileTip(part.name)
+				b := ui.ButtonBase(c.Key("crumb-file")).Height(crumbsH-6).Padding(0, 5).Margin(0, -5, 0, 0).Radius(4).
+					AlignItems(ui.Center).Shrink(1).MinWidth(24).Label(label)
+				if on || b.Hovered() {
+					b.Background(p.hover)
+				}
+				b.Transition(hoverFade)
+				b.Children(func() {
+					// A long name, as a commit's subject, ends in an ellipsis.
+					ui.Text(c, part.name).FontSize(12).SingleLine().TextColor(p.text).Shrink(1).MinWidth(24)
+				})
+				if b.Clicked() {
+					a.openFileSymbols(col, t)
 				}
 				if on {
 					a.crumbsBox(c, b)
@@ -1274,7 +1326,7 @@ func (a *app) statusFit(c *ui.Context, width float32) statusVisibility {
 		add(&v.lines, measure(locales.LinesCount(n), false))
 		add(&v.eol, measure(eol, false))
 		add(&v.indent, measure(d.indent.String(), false))
-		add(&v.language, measure(highlight.DisplayName(d.hl.Lexer()), false))
+		add(&v.language, measure(documentLanguageName(d.document), false))
 	}
 	if a.host.account() != "" {
 		used += syncStatusW
@@ -1620,7 +1672,7 @@ func (a *app) statusBar(c *ui.Context) {
 			}
 		})
 		if visible.language {
-			item("lang", highlight.DisplayName(d.hl.Lexer()), "", nil, nil)
+			item("lang", documentLanguageName(d.document), locales.CmdEditorChangeLanguage(), nil, a.openLanguagePicker)
 		}
 	})
 }

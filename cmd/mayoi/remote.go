@@ -285,6 +285,14 @@ func (a *app) reconnected() {
 
 // reconnect connects the folder's host again.
 func (a *app) reconnect() {
+	if windowsSSH(a.conn) && a.link.kind == linkOnline {
+		for _, s := range a.terms {
+			if a.waitingSSH(s) {
+				a.restartTerminal(s)
+			}
+		}
+		return
+	}
 	if a.conn != nil && a.link.offline() {
 		a.link.stopTimer()
 		a.link = link{kind: linkConnecting}
@@ -338,18 +346,30 @@ func (a *app) remoteLoaded(d *document, path string, info fs.FileInfo, data []by
 	if !slices.Contains(a.docs, d) || d.path != path {
 		return
 	}
-	defer d.readDone()
+	// The read answers what waits for the document, unless the log read
+	// takes it over: that one answers them when it ends.
+	deferred := true
+	defer func() {
+		if deferred {
+			d.readDone()
+		}
+	}()
 	var enc *textEncoding
 	long := 0
 	if err == nil {
 		data, enc, long, err = decodeDocument(path, data)
 	}
 	if err != nil {
-		if !remote.Is(path) && errors.Is(err, errLongLine) && a.longLineWhole(path) {
-			// A file over the threshold with a line too long for the
-			// usual read is read whole instead: its text shows, long
-			// lines and all. A smaller one keeps the editor's guard.
+		if !remote.Is(path) && a.logThreshold() > 0 && (errors.Is(err, errLongLine) || errors.Is(err, remote.ErrTooLarge)) {
+			// A local file too long, or too large, for the usual read is
+			// read in the background instead: whole, or in windows when
+			// it is too big for that. A file too small to read whole
+			// keeps the editor's guard, as the read decides.
+			d.logLongLine = errors.Is(err, errLongLine)
 			d.sync = syncIdle
+			// The log read answers what waits for the document: the
+			// deferred readDone here must not go first.
+			deferred = false
 			a.loadLog(d)
 			return
 		}
@@ -741,7 +761,8 @@ func (a *app) remoteStatus(c *ui.Context, text func(string) ui.Element) {
 		text(label)
 	})
 	b.Menu(func(m *ui.Menu) {
-		if m.Item(locales.RemoteReconnect()).Disabled(!a.link.offline()).Chosen() {
+		canReconnect := a.link.offline() || a.link.kind == linkOnline && slices.ContainsFunc(a.terms, a.waitingSSH)
+		if m.Item(locales.RemoteReconnect()).Disabled(!canReconnect).Chosen() {
 			a.reconnect()
 		}
 		if m.Item(locales.RemoteDisconnect()).Disabled(a.link.offline()).Chosen() {
@@ -765,10 +786,16 @@ func (a *app) remoteStatus(c *ui.Context, text func(string) ui.Element) {
 
 // loadingView shows in place of the editor of a file not read yet:
 // that it is being read, or why it could not be, with a button to try
-// again.
-func (a *app) loadingView(c *ui.Context, d *editor) {
+// again. Pressed, it makes its tab the one commands are for, as a press
+// on an editor's text does; it takes no focus itself, to add no stop of
+// Tab.
+func (a *app) loadingView(c *ui.Context, col *column, d *editor) {
 	p := a.pal
-	ui.Column(c).Fill().Center().Gap(10).Background(p.editor).Padding(24).Children(func() {
+	page := ui.Column(c).Fill().Center().Gap(10).Background(p.editor).Padding(24)
+	if page.Pressed() && (a.col != slices.Index(a.cols, col) || a.focus != paneEditor) {
+		a.activate(col, col.active, true)
+	}
+	page.Children(func() {
 		if d.sync == syncLoading {
 			if d.readingAt.IsZero() {
 				d.readingAt = c.Now()
@@ -812,6 +839,8 @@ func (a *app) loadingView(c *ui.Context, d *editor) {
 		// A binary file or one with a line too long fails again the same way.
 		retry := !errors.Is(d.loadErr, remote.ErrOffline) && !errors.Is(d.loadErr, errBinary) && !errors.Is(d.loadErr, errLongLine)
 		if retry && ui.Button(c.Key("retry:"+d.path), locales.RemoteTryAgain()).Clicked() {
+			// Its text, once read, takes the keyboard if it is still here.
+			a.activate(col, col.active, true)
 			a.loadFile(d.document)
 		}
 	})
@@ -820,6 +849,7 @@ func (a *app) loadingView(c *ui.Context, d *editor) {
 // shutdown stops watching the folder and lets go of its connection, as
 // the project closes for good.
 func (a *app) shutdown() {
+	a.closeCompletion()
 	a.closePluginWindow()
 	a.loadsClosed = true
 	a.docClosed(nil)

@@ -175,6 +175,14 @@ func (l *logDoc) close() {
 	l.mu.Unlock()
 }
 
+// setPath takes a file saved elsewhere, as Save As chose, as the file the
+// document reads from now on.
+func (l *logDoc) setPath(path string) {
+	l.mu.Lock()
+	l.path = path
+	l.mu.Unlock()
+}
+
 // fileOf returns the index of the file as it is, for a read that works on
 // it on its own.
 func (l *logDoc) fileOf() *logFile {
@@ -184,7 +192,7 @@ func (l *logDoc) fileOf() *logFile {
 }
 
 // scanLog reads a whole file once, making the index of its lines. The
-// scanLog reads a whole file once, making the index of its lines. The
+// file is read from f, of size bytes; stamp is what the file was. The
 // file is read from f, of size bytes; stamp is what the file was. The
 // read tells progress and stops when stop closes.
 func scanLog(f *os.File, size int64, stamp *fileStamp, stop <-chan struct{}, progress func(read, total int64)) (*logFile, error) {
@@ -1047,8 +1055,9 @@ func runesSuffix(s string, n int) string {
 // so that a failure keeps the old file, and returns what the saved file
 // holds: its stat and the index of its lines. The edits written are those
 // given, a snapshot of the document's; the document's own are for the
-// caller to move over the new base.
-func (l *logDoc) saveTo(path string, crlf bool, saved []logEdit) (fs.FileInfo, *logFile, error) {
+// caller to move over the new base. A file that changed under the
+// document is not written over unless overwrite says so.
+func (l *logDoc) saveTo(path string, crlf bool, saved []logEdit, overwrite bool) (fs.FileInfo, *logFile, error) {
 	// One reader of the file at a time, so that the file it reads is the
 	// one it puts in place. Its own hold of it ends before that: a file
 	// cannot be renamed over while it is open on Windows.
@@ -1069,8 +1078,10 @@ func (l *logDoc) saveTo(path string, crlf bool, saved []logEdit) (fs.FileInfo, *
 	// The file is not as it was read: a save would put the text over what
 	// stands there now, cutting what was appended to it and writing past
 	// where it was taken short. It fails where the person sees it, as a
-	// remote conflict does, rather than write the file away.
-	if rd.file.stamp != nil {
+	// remote conflict does, rather than write the file away. A save to a
+	// path it was not read from, as Save As chooses, has no file of its
+	// own to be changed under it.
+	if !overwrite && path == l.path && rd.file.stamp != nil {
 		info, err := os.Stat(path)
 		if err != nil {
 			return nil, nil, err
